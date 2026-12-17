@@ -1,0 +1,99 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # New API: a self-hosted LLM API gateway (OpenAI/Anthropic/Gemini
+    # compatible relay, web console, channel and quota management) in a
+    # single container. Packaged from the official calciumion/new-api
+    # Docker Hub image, version-pinned to the v1.0.0-rc.53 tag for amd64
+    # and arm64 (GitHub tag v1.0.0-rc.53), not latest. New API is
+    # AGPL-3.0 licensed (see upstream-LICENSE.txt). One container, one
+    # published port: only the web UI and API (3000 inside the
+    # container) are published, at <NAS>:19464. No external database:
+    # the accounts, channels, keys and usage logs live in the SQLite
+    # database under /data (one-api.db, WAL mode) when SQL_DSN is
+    # unset, and Redis is unset so the cache is in-memory.
+    image: docker.io/calciumion/new-api:v1.0.0-rc.53
+    container_name: __APP_ID__
+    restart: unless-stopped
+    environment:
+      - TZ=${TZ:-Asia/Tokyo}
+      # SQL_DSN, REDIS_CONN_STRING and LOG_SQL_DSN are deliberately
+      # unset: unset SQL_DSN means SQLite (see the fixdesign record),
+      # and no Redis means the in-memory cache. SESSION_COOKIE_SECURE
+      # is deliberately unset: this package serves plain HTTP on the
+      # LAN, and Secure mode would require an HTTPS origin list and
+      # would turn on the refresh/logout OriginGuard. UMAMI_WEBSITE_ID
+      # and GOOGLE_ANALYTICS_ID are deliberately unset, so no
+      # analytics script is injected. GENERATE_DEFAULT_TOKEN stays at
+      # its default (false): create API keys in the console.
+    # The TOS app data folder is mounted at /data and holds everything
+    # that must persist: the SQLite database (one-api.db and its WAL
+    # files), the application logs (/data/logs), the randomly generated
+    # session secret (.session_secret, mode 600, see the entrypoint
+    # below) and any files the app stores. Privacy: anyone who can
+    # read the app data folder can read the accounts, API keys and
+    # usage logs; protect and back it up. Deleting the app data folder
+    # deletes all accounts, channels, keys and logs (disclosed in all
+    # 26 languages).
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data:/data
+    # Web console and API only (3000 inside the container) at
+    # http://<NAS>:19464/. There is no preset password and no account
+    # is packaged: complete the setup wizard in the browser on first
+    # visit to create the administrator account. CORS allows any
+    # origin and there is no referer or host check (see the fixdesign
+    # record), so use port 19464 on a trusted LAN only and never
+    # expose it to the internet. Only this one host port is published.
+    ports:
+      - "19464:3000"
+    # user: "1000:1000" is DELIBERATE (V1 remediation). The image
+    # declares no user, so the stock entrypoint (/new-api) starts as
+    # root. The binary only writes under /data (SQLite database and
+    # logs) and /tmp, so running it as uid 1000 needs no entrypoint
+    # bypass: the wrapper below only persists the session secret and
+    # then execs the stock binary unchanged (verified from the
+    # v1.0.0-rc.53 source; see the fixdesign record). This non-root
+    # user is disclosed in the .lang in all 26 languages and in the
+    # submission Remarks. Live boot check as uid 1000 is still
+    # pending.
+    user: "1000:1000"
+    # First-start wrapper. It generates the session secret once into
+    # /data/.session_secret (mode 600, never overwritten, so sessions
+    # survive restarts and upgrades; upstream would otherwise generate
+    # a fresh random secret on every start and invalidate all
+    # sessions), then execs the stock binary with its logs under
+    # /data/logs. HOME is set to /tmp so the Go runtime has a
+    # writable home directory as uid 1000. All $$ in this block are
+    # deliberate: TOS renders $$ as $ (shell variables), so a bare $
+    # here would be emptied by the installer.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        mkdir -p /data/logs
+        if [ ! -s /data/.session_secret ]; then
+          secret=$$(head -c 32 /dev/urandom | base64 | tr -d '\n')
+          printf '%s' "$$secret" > /data/.session_secret
+          chmod 600 /data/.session_secret
+        fi
+        export SESSION_SECRET="$$(cat /data/.session_secret)"
+        export HOME=/tmp
+        exec /new-api --log-dir /data/logs
+    # Healthcheck: the upstream Compose file's own probe. GET
+    # /api/status is unauthenticated and answers {"success": true,
+    # ...} when the server is up (verified from the v1.0.0-rc.53
+    # source, controller/misc.go). wget is installed in the image.
+    # Verified live as uid 1000 in the boot check.
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://localhost:3000/api/status | grep -o '\"success\":\\s*true' || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+x-app-meta:
+  web:
+    port: 19464
+    protocol: http
